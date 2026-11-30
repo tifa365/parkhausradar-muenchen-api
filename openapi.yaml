@@ -1,0 +1,1629 @@
+openapi: 3.1.0
+info:
+  title: Parkhausradar München API
+  version: '1.1'
+  summary: Live free-space counts of Munich's public parking garages (OGC SensorThings API v1.1, read-only).
+  description: |
+    Unofficial documentation of the data API behind [parkhausradar.muenchen.de](https://parkhausradar.muenchen.de/),
+    reverse-engineered from the public web app and verified against the live service on 2026-11-30.
+
+    ## What it is
+    The web app reads a **FROST-Server** (an implementation of the
+    [OGC SensorThings API v1.1](https://docs.ogc.org/is/18-088/18-088.html)) through an
+    **allow-listed reverse proxy**. Only the collection `GET /Things` is exposed. All other
+    SensorThings paths (`/Locations`, `/Datastreams(1)`, `/Things(1)`, the service root, `/things`,
+    `/Things/`, …) answer **404 with an empty body**. Internally the proxy maps `/Things` to
+    `Projects(1)/Things` on `https://sdi.muenchen.de/FROST-Server/v1.1`, which is not publicly reachable.
+
+    No authentication, API key or cookie is needed.
+
+    ## Data model
+    ```
+    Thing (= one garage, 10 in total, ids 1–10)
+     ├─ properties: { pNumber: "P3", address, operatorUrl | null }
+     ├─ Locations[2]       properties.type = "garage" (exactly one) | "entrance"
+     └─ Datastreams[2]     properties.type = "freeSpaces" | "capacity" (exactly one each)
+         ├─ ObservedProperty   urn:parkhausradar:observedProperty:{freeSpaces|capacity}
+         ├─ Sensor             "Munich Parking Guidance System" (shared, id 1)
+         └─ Observations[]     { phenomenonTime, resultTime: null, result: <int> }
+    ```
+    * `Thing.name` is `"<pNumber> <display name>"`, e.g. `"P3 Salvatorplatz"`.
+    * A new observation is written **every 60 s** for both datastreams of every garage, all with the
+      same timestamp (`…:10Z`). `capacity` is written every minute too, although it stays constant.
+    * History starts at **2026-11-10T20:07:07Z**. No pruning has been observed so far
+      (≈28,700 observations per datastream on 2026-11-30).
+    * Occupancy = `(capacity − freeSpaces) / capacity`.
+
+    ### How the web app interprets the data
+    * A `freeSpaces` reading older than **15 minutes** counts as stale, and the status becomes `unknown`.
+    * The web app derives a status from the numbers:
+      * `full`: `free/capacity < 0.05` or `free < 10`.
+      * `free`: `free/capacity ≥ 0.2` and `free ≥ 30`.
+      * `limited`: anything else.
+    * The web app polls every 60 s while its tab is visible, with a 20 s timeout.
+
+    ## Query options & proxy quirks
+    * **Encode every query value completely**, like `encodeURIComponent` or `URLSearchParams`:
+      `$`→`%24`, `(`→`%28`, `;`→`%3B`, `=`→`%3D`, `,`→`%2C`, space→`+` or `%20`.
+      A value that contains a literal `=` and also a `%xx` escape is not percent-decoded at all. The result is a
+      `400 Query is not valid … Found string 20desc … of type INVALID`.
+    * **Unknown query parameters** (e.g. `foo=bar`) cause a 400.
+    * **Links point upstream.** `@iot.selfLink`, `@iot.navigationLink` and `@iot.nextLink` all start with
+      `https://sdi.muenchen.de/FROST-Server/v1.1/…`.
+      * For top-level paging, replace `https://sdi.muenchen.de/FROST-Server/v1.1/Projects(1)/Things` with
+        `https://parkhausradar.muenchen.de/api/frost/v1.1/Things`. The FROST-specific `$skipFilter` parameter
+        in those links is accepted.
+      * Nested `Observations@iot.nextLink`s (`/Datastreams(n)/Observations`) **cannot** be followed.
+        Page nested data with `$top`/`$skip` inside `$expand` instead, or with a
+        `phenomenonTime lt <oldest seen>` filter.
+    * **Page sizes.** Nested collections default to `$top=100`. The maximum is **10000**, and larger values
+      are silently clamped.
+    * **Ordering.** Observations come oldest first unless you add `$orderby=phenomenonTime desc`.
+    * **`$filter` geo functions** (`geo.distance`, `st_within`, `st_intersects`) work in **degrees**
+      (WGS 84), not metres.
+    * **CORS.** With an `Origin` header the server answers with `Access-Control-Allow-Origin: *`, so browser
+      apps on other origins can call it. `OPTIONS` preflights are blocked by the F5 web-application
+      firewall (503 HTML), so stick to *simple* requests: GET without custom headers.
+    * **Firewall.** Requests with an empty `User-Agent` get a 503 HTML block page. Responses set a
+      load-balancer cookie that can be ignored.
+    * **Caching.** Responses are `Cache-Control: no-cache, no-store`.
+
+    ## Fair use
+    This is production infrastructure of the City of Munich. Poll at most once per minute, which matches
+    the data's update rate, and fetch history in large pages rather than many small requests.
+  license:
+    name: Data © Landeshauptstadt München. Check the terms of use on parkhausradar.muenchen.de before re-using the data.
+    identifier: LicenseRef-LHM-Parkhausradar
+  x-upstream: https://sdi.muenchen.de/FROST-Server/v1.1
+externalDocs:
+  description: OGC SensorThings API Part 1 (Sensing) v1.1, which defines the query language used here
+  url: https://docs.ogc.org/is/18-088/18-088.html
+servers:
+- url: https://parkhausradar.muenchen.de/api/frost/v1.1
+  description: Public proxy used by the Parkhausradar web app
+tags:
+- name: Things
+  description: Parking garages and, through `$expand`, their locations, datastreams and observations.
+paths:
+  /Things:
+    get:
+      tags:
+      - Things
+      operationId: listThings
+      summary: List parking garages (optionally with locations, datastreams and observations)
+      description: |
+        Returns the collection of parking garages (SensorThings `Thing`s). All related data is reached
+        through `$expand`, because this is the only path the proxy exposes.
+
+        **Common requests**, shown with the values decoded for readability. Encode them when you send them.
+
+        | Purpose | Query |
+        |---|---|
+        | Current free spaces + capacity of every garage (what the web app sends) | `$select=id,name,properties&$top=1000&$expand=Locations($select=name,location,properties),Datastreams($select=properties;$expand=Observations($top=1;$orderby=phenomenonTime desc;$select=phenomenonTime,result))` |
+        | Number of garages | `$count=true&$top=0` |
+        | One garage by P-number | `$filter=properties/pNumber eq 'P3'` |
+        | Last 50 free-space readings of one garage | `$filter=properties/pNumber eq 'P3'&$select=id,name&$expand=Datastreams($filter=properties/type eq 'freeSpaces';$select=id,name;$expand=Observations($top=50;$orderby=phenomenonTime desc;$select=id,phenomenonTime,result))` |
+        | Readings in a time window | `…$expand=Datastreams($expand=Observations($filter=phenomenonTime ge 2026-11-30T08:00:00Z and phenomenonTime lt 2026-11-30T09:00:00Z;$top=10000))` |
+        | Everything about one garage | `$top=1&$expand=Locations,Datastreams($expand=Observations($top=3;$orderby=phenomenonTime desc),ObservedProperty,Sensor)` |
+        | Garages near a point | `$filter=geo.distance(Locations/location, geography'POINT(11.5755 48.1374)') lt 0.005` (degrees) |
+        | GeoJSON / CSV output | `$resultFormat=GeoJSON` or `$resultFormat=CSV` |
+      parameters:
+      - $ref: '#/components/parameters/select'
+      - $ref: '#/components/parameters/expand'
+      - $ref: '#/components/parameters/filter'
+      - $ref: '#/components/parameters/orderby'
+      - $ref: '#/components/parameters/top'
+      - $ref: '#/components/parameters/skip'
+      - $ref: '#/components/parameters/count'
+      - $ref: '#/components/parameters/resultFormat'
+      - $ref: '#/components/parameters/skipFilter'
+      responses:
+        '200':
+          description: |
+            A page of garages. The response format depends on `$resultFormat`:
+            `application/json` by default, `application/geo+json` for `GeoJSON`, and `text/csv` for `CSV`.
+          headers:
+            Access-Control-Allow-Origin:
+              description: Sent as `*` when the request carries an `Origin` header.
+              schema:
+                type: string
+            Cache-Control:
+              description: Always `no-cache, no-store, max-age=0, must-revalidate`.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ThingCollection'
+              examples:
+                frontendQuery:
+                  summary: Current status of all garages (the web app's query)
+                  description: |
+                    `GET /Things?%24select=id%2Cname%2Cproperties&%24top=1000&%24expand=Locations%28%24select%3Dname%2Clocation%2Cproperties%29%2CDatastreams%28%24select%3Dproperties%3B%24expand%3DObservations%28%24top%3D1%3B%24orderby%3DphenomenonTime+desc%3B%24select%3DphenomenonTime%2Cresult%29%29`
+                  value:
+                    value:
+                    - '@iot.id': 1
+                      name: P3 Salvatorplatz
+                      properties:
+                        address: Salvatorplatz
+                        pNumber: P3
+                        operatorUrl: https://www.q-park.de/de-de/staedte/m%C3%BCnchen/salvatorplatz-altstadt/
+                      Locations:
+                      - name: P3 Garage
+                        location:
+                          type: Point
+                          coordinates:
+                          - 11.574566804242702
+                          - 48.14226715163222
+                        properties:
+                          type: garage
+                      - name: P3 Entrance 1
+                        location:
+                          type: Point
+                          coordinates:
+                          - 11.574566804242702
+                          - 48.14226715163222
+                        properties:
+                          type: entrance
+                      Datastreams:
+                      - properties:
+                          type: freeSpaces
+                        Observations:
+                        - phenomenonTime: '2026-11-30T18:12:10Z'
+                          result: 80
+                        Observations@iot.nextLink: https://sdi.muenchen.de/FROST-Server/v1.1/Datastreams(1)/Observations?$top=1&$skip=1&$select=phenomenonTime,result&$orderby=phenomenonTime+desc,%40iot.id+asc&$skipFilter=%28phenomenonTime+lt+2026-11-30T18%3A12%3A10Z%29
+                      - properties:
+                          type: capacity
+                        Observations:
+                        - phenomenonTime: '2026-11-30T18:12:10Z'
+                          result: 299
+                        Observations@iot.nextLink: https://sdi.muenchen.de/FROST-Server/v1.1/Datastreams(2)/Observations?$top=1&$skip=1&$select=phenomenonTime,result&$orderby=phenomenonTime+desc,%40iot.id+asc&$skipFilter=%28phenomenonTime+lt+2026-11-30T18%3A12%3A10Z%29
+                    - '@iot.id': 2
+                      name: P6 Schrannenhalle
+                      properties:
+                        address: Prälat-Zistl-Straße 3
+                        pNumber: P6
+                        operatorUrl: https://www.q-park.de/de-de/staedte/m%C3%BCnchen/schrannenhalle-viktualienmarkt/
+                      Locations:
+                      - name: P6 Garage
+                        location:
+                          type: Point
+                          coordinates:
+                          - 11.57387705400834
+                          - 48.13408625120279
+                        properties:
+                          type: garage
+                      - name: P6 Entrance 1
+                        location:
+                          type: Point
+                          coordinates:
+                          - 11.57387705400834
+                          - 48.13408625120279
+                        properties:
+                          type: entrance
+                      Datastreams:
+                      - properties:
+                          type: freeSpaces
+                        Observations:
+                        - phenomenonTime: '2026-11-30T18:12:10Z'
+                          result: 41
+                        Observations@iot.nextLink: https://sdi.muenchen.de/FROST-Server/v1.1/Datastreams(3)/Observations?$top=1&$skip=1&$select=phenomenonTime,result&$orderby=phenomenonTime+desc,%40iot.id+asc&$skipFilter=%28phenomenonTime+lt+2026-11-30T18%3A12%3A10Z%29
+                      - properties:
+                          type: capacity
+                        Observations:
+                        - phenomenonTime: '2026-11-30T18:12:10Z'
+                          result: 161
+                        Observations@iot.nextLink: https://sdi.muenchen.de/FROST-Server/v1.1/Datastreams(4)/Observations?$top=1&$skip=1&$select=phenomenonTime,result&$orderby=phenomenonTime+desc,%40iot.id+asc&$skipFilter=%28phenomenonTime+lt+2026-11-30T18%3A12%3A10Z%29
+                    - '@iot.id': 3
+                      name: P8 Pschorr
+                      properties:
+                        address: Altheimer Eck 16
+                        pNumber: P8
+                        operatorUrl: https://www.q-park.de/de-de/staedte/m%C3%BCnchen/pschorr-garage-altstadt/
+                      Locations:
+                      - name: P8 Garage
+                        location:
+                          type: Point
+                          coordinates:
+                          - 11.569812331263554
+                          - 48.137691308371075
+                        properties:
+                          type: garage
+                      - name: P8 Entrance 1
+                        location:
+                          type: Point
+                          coordinates:
+                          - 11.569956731808581
+                          - 48.13747769941879
+                        properties:
+                          type: entrance
+                      Datastreams:
+                      - properties:
+                          type: freeSpaces
+                        Observations:
+                        - phenomenonTime: '2026-11-30T18:12:10Z'
+                          result: 79
+                        Observations@iot.nextLink: https://sdi.muenchen.de/FROST-Server/v1.1/Datastreams(5)/Observations?$top=1&$skip=1&$select=phenomenonTime,result&$orderby=phenomenonTime+desc,%40iot.id+asc&$skipFilter=%28phenomenonTime+lt+2026-11-30T18%3A12%3A10Z%29
+                      - properties:
+                          type: capacity
+                        Observations:
+                        - phenomenonTime: '2026-11-30T18:12:10Z'
+                          result: 193
+                        Observations@iot.nextLink: https://sdi.muenchen.de/FROST-Server/v1.1/Datastreams(6)/Observations?$top=1&$skip=1&$select=phenomenonTime,result&$orderby=phenomenonTime+desc,%40iot.id+asc&$skipFilter=%28phenomenonTime+lt+2026-11-30T18%3A12%3A10Z%29
+                    - '@iot.id': 4
+                      name: P9 Oberpollinger
+                      properties:
+                        address: Maxburgstraße 7
+                        pNumber: P9
+                        operatorUrl: https://www.oberpollinger.de/ihr-besuch-bei-uns/
+                      Locations:
+                      - name: P9 Garage
+                        location:
+                          type: Point
+                          coordinates:
+                          - 11.568859299439804
+                          - 48.140070580834966
+                        properties:
+                          type: garage
+                      - name: P9 Entrance 1
+                        location:
+                          type: Point
+                          coordinates:
+                          - 11.568859299439804
+                          - 48.140070580834966
+                        properties:
+                          type: entrance
+                      Datastreams:
+                      - properties:
+                          type: freeSpaces
+                        Observations:
+                        - phenomenonTime: '2026-11-30T18:12:10Z'
+                          result: 208
+                        Observations@iot.nextLink: https://sdi.muenchen.de/FROST-Server/v1.1/Datastreams(7)/Observations?$top=1&$skip=1&$select=phenomenonTime,result&$orderby=phenomenonTime+desc,%40iot.id+asc&$skipFilter=%28phenomenonTime+lt+2026-11-30T18%3A12%3A10Z%29
+                      - properties:
+                          type: capacity
+                        Observations:
+                        - phenomenonTime: '2026-11-30T18:12:10Z'
+                          result: 357
+                        Observations@iot.nextLink: https://sdi.muenchen.de/FROST-Server/v1.1/Datastreams(8)/Observations?$top=1&$skip=1&$select=phenomenonTime,result&$orderby=phenomenonTime+desc,%40iot.id+asc&$skipFilter=%28phenomenonTime+lt+2026-11-30T18%3A12%3A10Z%29
+                    - '@iot.id': 5
+                      name: P14 Oberanger
+                      properties:
+                        address: Oberanger 27
+                        pNumber: P14
+                        operatorUrl: https://www.contipark.de/de/parken/muenchen/tiefgarage-oberanger/
+                      Locations:
+                      - name: P14 Garage
+                        location:
+                          type: Point
+                          coordinates:
+                          - 11.571280573646892
+                          - 48.134626749409605
+                        properties:
+                          type: garage
+                      - name: P14 Entrance 1
+                        location:
+                          type: Point
+                          coordinates:
+                          - 11.571186792354805
+                          - 48.13474210870587
+                        properties:
+                          type: entrance
+                      Datastreams:
+                      - properties:
+                          type: freeSpaces
+                        Observations:
+                        - phenomenonTime: '2026-11-30T18:12:10Z'
+                          result: 191
+                        Observations@iot.nextLink: https://sdi.muenchen.de/FROST-Server/v1.1/Datastreams(9)/Observations?$top=1&$skip=1&$select=phenomenonTime,result&$orderby=phenomenonTime+desc,%40iot.id+asc&$skipFilter=%28phenomenonTime+lt+2026-11-30T18%3A12%3A10Z%29
+                      - properties:
+                          type: capacity
+                        Observations:
+                        - phenomenonTime: '2026-11-30T18:12:10Z'
+                          result: 397
+                        Observations@iot.nextLink: https://sdi.muenchen.de/FROST-Server/v1.1/Datastreams(10)/Observations?$top=1&$skip=1&$select=phenomenonTime,result&$orderby=phenomenonTime+desc,%40iot.id+asc&$skipFilter=%28phenomenonTime+lt+2026-11-30T18%3A12%3A10Z%29
+                    - '@iot.id': 6
+                      name: P15 Hofbräuhaus
+                      properties:
+                        address: Thomas-Wimmer-Ring 9a
+                        pNumber: P15
+                        operatorUrl: https://www.q-park.de/de-de/staedte/m%C3%BCnchen/hofbr%C3%A4uhaus/
+                      Locations:
+                      - name: P15 Garage
+                        location:
+                          type: Point
+                          coordinates:
+                          - 11.584608900039248
+                          - 48.13667441935935
+                        properties:
+                          type: garage
+                      - name: P15 Entrance 1
+                        location:
+                          type: Point
+                          coordinates:
+                          - 11.584608900039248
+                          - 48.13667441935935
+                        properties:
+                          type: entrance
+                      Datastreams:
+                      - properties:
+                          type: freeSpaces
+                        Observations:
+                        - phenomenonTime: '2026-11-30T18:12:10Z'
+                          result: 103
+                        Observations@iot.nextLink: https://sdi.muenchen.de/FROST-Server/v1.1/Datastreams(11)/Observations?$top=1&$skip=1&$select=phenomenonTime,result&$orderby=phenomenonTime+desc,%40iot.id+asc&$skipFilter=%28phenomenonTime+lt+2026-11-30T18%3A12%3A10Z%29
+                      - properties:
+                          type: capacity
+                        Observations:
+                        - phenomenonTime: '2026-11-30T18:12:10Z'
+                          result: 383
+                        Observations@iot.nextLink: https://sdi.muenchen.de/FROST-Server/v1.1/Datastreams(12)/Observations?$top=1&$skip=1&$select=phenomenonTime,result&$orderby=phenomenonTime+desc,%40iot.id+asc&$skipFilter=%28phenomenonTime+lt+2026-11-30T18%3A12%3A10Z%29
+                    - '@iot.id': 7
+                      name: P17 Oper
+                      properties:
+                        address: Max-Joseph-Platz 4
+                        pNumber: P17
+                        operatorUrl: https://www.operngarage.de/
+                      Locations:
+                      - name: P17 Garage
+                        location:
+                          type: Point
+                          coordinates:
+                          - 11.577765576094464
+                          - 48.14023164082478
+                        properties:
+                          type: garage
+                      - name: P17 Entrance 1
+                        location:
+                          type: Point
+                          coordinates:
+                          - 11.577765576094464
+                          - 48.14023164082478
+                        properties:
+                          type: entrance
+                      Datastreams:
+                      - properties:
+                          type: freeSpaces
+                        Observations:
+                        - phenomenonTime: '2026-11-30T18:12:10Z'
+                          result: 34
+                        Observations@iot.nextLink: https://sdi.muenchen.de/FROST-Server/v1.1/Datastreams(13)/Observations?$top=1&$skip=1&$select=phenomenonTime,result&$orderby=phenomenonTime+desc,%40iot.id+asc&$skipFilter=%28phenomenonTime+lt+2026-11-30T18%3A12%3A10Z%29
+                      - properties:
+                          type: capacity
+                        Observations:
+                        - phenomenonTime: '2026-11-30T18:12:10Z'
+                          result: 323
+                        Observations@iot.nextLink: https://sdi.muenchen.de/FROST-Server/v1.1/Datastreams(14)/Observations?$top=1&$skip=1&$select=phenomenonTime,result&$orderby=phenomenonTime+desc,%40iot.id+asc&$skipFilter=%28phenomenonTime+lt+2026-11-30T18%3A12%3A10Z%29
+                    - '@iot.id': 8
+                      name: P18 Färbergraben
+                      properties:
+                        address: Färbergraben 5
+                        pNumber: P18
+                        operatorUrl: https://www.city-parkhaus-muenchen.de/
+                      Locations:
+                      - name: P18 Garage
+                        location:
+                          type: Point
+                          coordinates:
+                          - 11.571627164837071
+                          - 48.137401906891014
+                        properties:
+                          type: garage
+                      - name: P18 Entrance 1
+                        location:
+                          type: Point
+                          coordinates:
+                          - 11.571999428932374
+                          - 48.13706746396541
+                        properties:
+                          type: entrance
+                      Datastreams:
+                      - properties:
+                          type: freeSpaces
+                        Observations:
+                        - phenomenonTime: '2026-11-30T18:12:10Z'
+                          result: 199
+                        Observations@iot.nextLink: https://sdi.muenchen.de/FROST-Server/v1.1/Datastreams(15)/Observations?$top=1&$skip=1&$select=phenomenonTime,result&$orderby=phenomenonTime+desc,%40iot.id+asc&$skipFilter=%28phenomenonTime+lt+2026-11-30T18%3A12%3A10Z%29
+                      - properties:
+                          type: capacity
+                        Observations:
+                        - phenomenonTime: '2026-11-30T18:12:10Z'
+                          result: 350
+                        Observations@iot.nextLink: https://sdi.muenchen.de/FROST-Server/v1.1/Datastreams(16)/Observations?$top=1&$skip=1&$select=phenomenonTime,result&$orderby=phenomenonTime+desc,%40iot.id+asc&$skipFilter=%28phenomenonTime+lt+2026-11-30T18%3A12%3A10Z%29
+                    - '@iot.id': 9
+                      name: P22 Isarparkhaus
+                      properties:
+                        address: Baaderstraße 6
+                        pNumber: P22
+                        operatorUrl: null
+                      Locations:
+                      - name: P22 Garage
+                        location:
+                          type: Point
+                          coordinates:
+                          - 11.580992876844881
+                          - 48.13316694365438
+                        properties:
+                          type: garage
+                      - name: P22 Entrance 1
+                        location:
+                          type: Point
+                          coordinates:
+                          - 11.580992876844881
+                          - 48.13316694365438
+                        properties:
+                          type: entrance
+                      Datastreams:
+                      - properties:
+                          type: freeSpaces
+                        Observations:
+                        - phenomenonTime: '2026-11-30T18:12:10Z'
+                          result: 44
+                        Observations@iot.nextLink: https://sdi.muenchen.de/FROST-Server/v1.1/Datastreams(17)/Observations?$top=1&$skip=1&$select=phenomenonTime,result&$orderby=phenomenonTime+desc,%40iot.id+asc&$skipFilter=%28phenomenonTime+lt+2026-11-30T18%3A12%3A10Z%29
+                      - properties:
+                          type: capacity
+                        Observations:
+                        - phenomenonTime: '2026-11-30T18:12:10Z'
+                          result: 150
+                        Observations@iot.nextLink: https://sdi.muenchen.de/FROST-Server/v1.1/Datastreams(18)/Observations?$top=1&$skip=1&$select=phenomenonTime,result&$orderby=phenomenonTime+desc,%40iot.id+asc&$skipFilter=%28phenomenonTime+lt+2026-11-30T18%3A12%3A10Z%29
+                    - '@iot.id': 10
+                      name: P24 Hauptbahnhof Süd
+                      properties:
+                        address: Senefelderstr. 6
+                        pNumber: P24
+                        operatorUrl: https://www.contipark.de/de/parken/muenchen/tiefgarage-hauptbahnhof-sued-p4/
+                      Locations:
+                      - name: P24 Garage
+                        location:
+                          type: Point
+                          coordinates:
+                          - 11.560111641825463
+                          - 48.13855506735079
+                        properties:
+                          type: garage
+                      - name: P24 Entrance 1
+                        location:
+                          type: Point
+                          coordinates:
+                          - 11.560111641825463
+                          - 48.13855506735079
+                        properties:
+                          type: entrance
+                      Datastreams:
+                      - properties:
+                          type: freeSpaces
+                        Observations:
+                        - phenomenonTime: '2026-11-30T18:12:10Z'
+                          result: 95
+                        Observations@iot.nextLink: https://sdi.muenchen.de/FROST-Server/v1.1/Datastreams(19)/Observations?$top=1&$skip=1&$select=phenomenonTime,result&$orderby=phenomenonTime+desc,%40iot.id+asc&$skipFilter=%28phenomenonTime+lt+2026-11-30T18%3A12%3A10Z%29
+                      - properties:
+                          type: capacity
+                        Observations:
+                        - phenomenonTime: '2026-11-30T18:12:10Z'
+                          result: 197
+                        Observations@iot.nextLink: https://sdi.muenchen.de/FROST-Server/v1.1/Datastreams(20)/Observations?$top=1&$skip=1&$select=phenomenonTime,result&$orderby=phenomenonTime+desc,%40iot.id+asc&$skipFilter=%28phenomenonTime+lt+2026-11-30T18%3A12%3A10Z%29
+                fullExpand:
+                  summary: One garage with every related entity
+                  description: '`GET /Things?$top=1&$expand=Locations,Datastreams($expand=Observations($top=3;$orderby=phenomenonTime desc),ObservedProperty,Sensor)`'
+                  value:
+                    value:
+                    - '@iot.selfLink': https://sdi.muenchen.de/FROST-Server/v1.1/Things(1)
+                      '@iot.id': 1
+                      name: P3 Salvatorplatz
+                      description: Parking garage P3
+                      properties:
+                        address: Salvatorplatz
+                        pNumber: P3
+                        operatorUrl: https://www.q-park.de/de-de/staedte/m%C3%BCnchen/salvatorplatz-altstadt/
+                      restricted: false
+                      Locations:
+                      - '@iot.selfLink': https://sdi.muenchen.de/FROST-Server/v1.1/Locations(1)
+                        '@iot.id': 1
+                        name: P3 Garage
+                        description: P3 Garage
+                        encodingType: application/geo+json
+                        location:
+                          type: Point
+                          coordinates:
+                          - 11.574566804242702
+                          - 48.14226715163222
+                        properties:
+                          type: garage
+                        restricted: false
+                      - '@iot.selfLink': https://sdi.muenchen.de/FROST-Server/v1.1/Locations(2)
+                        '@iot.id': 2
+                        name: P3 Entrance 1
+                        description: P3 Entrance 1
+                        encodingType: application/geo+json
+                        location:
+                          type: Point
+                          coordinates:
+                          - 11.574566804242702
+                          - 48.14226715163222
+                        properties:
+                          type: entrance
+                        restricted: false
+                      Datastreams:
+                      - '@iot.selfLink': https://sdi.muenchen.de/FROST-Server/v1.1/Datastreams(1)
+                        '@iot.id': 1
+                        name: P3 Available parking spaces
+                        description: P3 Available parking spaces
+                        observationType: http://www.opengis.net/def/observationType/OGC-OM/2.0/OM_CountObservation
+                        unitOfMeasurement:
+                          name: Parking spaces
+                          definition: urn:parkhausradar:unit:parkingSpaces
+                          symbol: ''
+                        observedArea:
+                          type: Point
+                          coordinates:
+                          - 11.574566804
+                          - 48.142267152
+                        phenomenonTime: 2026-11-10T20:07:07Z/2026-11-30T18:12:10Z
+                        properties:
+                          type: freeSpaces
+                        restricted: false
+                        Observations:
+                        - '@iot.selfLink': https://sdi.muenchen.de/FROST-Server/v1.1/Observations(573359)
+                          '@iot.id': 573359
+                          phenomenonTime: '2026-11-30T18:12:10Z'
+                          resultTime: null
+                          result: 80
+                        - '@iot.selfLink': https://sdi.muenchen.de/FROST-Server/v1.1/Observations(573339)
+                          '@iot.id': 573339
+                          phenomenonTime: '2026-11-30T18:11:10Z'
+                          resultTime: null
+                          result: 80
+                        - '@iot.selfLink': https://sdi.muenchen.de/FROST-Server/v1.1/Observations(573319)
+                          '@iot.id': 573319
+                          phenomenonTime: '2026-11-30T18:10:10Z'
+                          resultTime: null
+                          result: 78
+                        Observations@iot.nextLink: https://sdi.muenchen.de/FROST-Server/v1.1/Datastreams(1)/Observations?$top=3&$skip=3&$orderby=phenomenonTime+desc,%40iot.id+asc&$skipFilter=%28phenomenonTime+lt+2026-11-30T18%3A10%3A10Z%29
+                        ObservedProperty:
+                          '@iot.selfLink': https://sdi.muenchen.de/FROST-Server/v1.1/ObservedProperties(1)
+                          '@iot.id': 1
+                          name: Available parking spaces
+                          definition: urn:parkhausradar:observedProperty:freeSpaces
+                          description: Number of available parking spaces reported by the parking guidance system
+                        Sensor:
+                          '@iot.selfLink': https://sdi.muenchen.de/FROST-Server/v1.1/Sensors(1)
+                          '@iot.id': 1
+                          name: Munich Parking Guidance System
+                          description: Parking garage counting systems published by the Munich Parking Guidance System
+                          encodingType: text/html
+                          metadata: https://pls-muc-z.com/pls/info/parkhaus.html
+                      - '@iot.selfLink': https://sdi.muenchen.de/FROST-Server/v1.1/Datastreams(2)
+                        '@iot.id': 2
+                        name: P3 Capacity
+                        description: P3 Capacity
+                        observationType: http://www.opengis.net/def/observationType/OGC-OM/2.0/OM_CountObservation
+                        unitOfMeasurement:
+                          name: Parking spaces
+                          definition: urn:parkhausradar:unit:parkingSpaces
+                          symbol: ''
+                        observedArea:
+                          type: Point
+                          coordinates:
+                          - 11.574566804
+                          - 48.142267152
+                        phenomenonTime: 2026-11-10T20:07:07Z/2026-11-30T18:12:10Z
+                        properties:
+                          type: capacity
+                        restricted: false
+                        Observations:
+                        - '@iot.selfLink': https://sdi.muenchen.de/FROST-Server/v1.1/Observations(573360)
+                          '@iot.id': 573360
+                          phenomenonTime: '2026-11-30T18:12:10Z'
+                          resultTime: null
+                          result: 299
+                        - '@iot.selfLink': https://sdi.muenchen.de/FROST-Server/v1.1/Observations(573340)
+                          '@iot.id': 573340
+                          phenomenonTime: '2026-11-30T18:11:10Z'
+                          resultTime: null
+                          result: 299
+                        - '@iot.selfLink': https://sdi.muenchen.de/FROST-Server/v1.1/Observations(573320)
+                          '@iot.id': 573320
+                          phenomenonTime: '2026-11-30T18:10:10Z'
+                          resultTime: null
+                          result: 299
+                        Observations@iot.nextLink: https://sdi.muenchen.de/FROST-Server/v1.1/Datastreams(2)/Observations?$top=3&$skip=3&$orderby=phenomenonTime+desc,%40iot.id+asc&$skipFilter=%28phenomenonTime+lt+2026-11-30T18%3A10%3A10Z%29
+                        ObservedProperty:
+                          '@iot.selfLink': https://sdi.muenchen.de/FROST-Server/v1.1/ObservedProperties(2)
+                          '@iot.id': 2
+                          name: Capacity
+                          definition: urn:parkhausradar:observedProperty:capacity
+                          description: Number of parking spaces reported by the parking guidance system
+                        Sensor:
+                          '@iot.selfLink': https://sdi.muenchen.de/FROST-Server/v1.1/Sensors(1)
+                          '@iot.id': 1
+                          name: Munich Parking Guidance System
+                          description: Parking garage counting systems published by the Munich Parking Guidance System
+                          encodingType: text/html
+                          metadata: https://pls-muc-z.com/pls/info/parkhaus.html
+                      HistoricalLocations@iot.navigationLink: https://sdi.muenchen.de/FROST-Server/v1.1/Things(1)/HistoricalLocations
+                      Locations@iot.navigationLink: https://sdi.muenchen.de/FROST-Server/v1.1/Things(1)/Locations
+                      MultiDatastreams@iot.navigationLink: https://sdi.muenchen.de/FROST-Server/v1.1/Things(1)/MultiDatastreams
+                      Projects@iot.navigationLink: https://sdi.muenchen.de/FROST-Server/v1.1/Things(1)/Projects
+                      Datastreams@iot.navigationLink: https://sdi.muenchen.de/FROST-Server/v1.1/Things(1)/Datastreams
+                    '@iot.nextLink': https://sdi.muenchen.de/FROST-Server/v1.1/Projects(1)/Things?$top=1&$skip=1&$expand=Locations,Datastreams%28%24expand%3DObservations%28%24top%3D3%3B%24orderby%3DphenomenonTime+desc%2C%40iot.id+asc%29%2CObservedProperty%2CSensor%3B%24orderby%3D%40iot.id+asc%29&$orderby=%40iot.id+asc&$skipFilter=%28%40iot.id+gt+1%29
+                filterByPNumber:
+                  summary: One garage selected by P-number
+                  description: '`GET /Things?$filter=properties/pNumber eq ''P3''` (with a small `$select`/`$expand`)'
+                  value:
+                    value:
+                    - '@iot.selfLink': https://sdi.muenchen.de/FROST-Server/v1.1/Things(1)
+                      '@iot.id': 1
+                      name: P3 Salvatorplatz
+                      description: Parking garage P3
+                      properties:
+                        address: Salvatorplatz
+                        pNumber: P3
+                        operatorUrl: https://www.q-park.de/de-de/staedte/m%C3%BCnchen/salvatorplatz-altstadt/
+                      restricted: false
+                      Locations:
+                      - '@iot.id': 1
+                        name: P3 Garage
+                        location:
+                          type: Point
+                          coordinates:
+                          - 11.574566804242702
+                          - 48.14226715163222
+                        properties:
+                          type: garage
+                      - '@iot.id': 2
+                        name: P3 Entrance 1
+                        location:
+                          type: Point
+                          coordinates:
+                          - 11.574566804242702
+                          - 48.14226715163222
+                        properties:
+                          type: entrance
+                      Datastreams:
+                      - '@iot.id': 1
+                        name: P3 Available parking spaces
+                        properties:
+                          type: freeSpaces
+                        Observations:
+                        - phenomenonTime: '2026-11-30T18:12:10Z'
+                          result: 80
+                        Observations@iot.nextLink: https://sdi.muenchen.de/FROST-Server/v1.1/Datastreams(1)/Observations?$top=1&$skip=1&$select=phenomenonTime,result&$orderby=phenomenonTime+desc,%40iot.id+asc&$skipFilter=%28phenomenonTime+lt+2026-11-30T18%3A12%3A10Z%29
+                      - '@iot.id': 2
+                        name: P3 Capacity
+                        properties:
+                          type: capacity
+                        Observations:
+                        - phenomenonTime: '2026-11-30T18:12:10Z'
+                          result: 299
+                        Observations@iot.nextLink: https://sdi.muenchen.de/FROST-Server/v1.1/Datastreams(2)/Observations?$top=1&$skip=1&$select=phenomenonTime,result&$orderby=phenomenonTime+desc,%40iot.id+asc&$skipFilter=%28phenomenonTime+lt+2026-11-30T18%3A12%3A10Z%29
+                      HistoricalLocations@iot.navigationLink: https://sdi.muenchen.de/FROST-Server/v1.1/Things(1)/HistoricalLocations
+                      Locations@iot.navigationLink: https://sdi.muenchen.de/FROST-Server/v1.1/Things(1)/Locations
+                      MultiDatastreams@iot.navigationLink: https://sdi.muenchen.de/FROST-Server/v1.1/Things(1)/MultiDatastreams
+                      Projects@iot.navigationLink: https://sdi.muenchen.de/FROST-Server/v1.1/Things(1)/Projects
+                      Datastreams@iot.navigationLink: https://sdi.muenchen.de/FROST-Server/v1.1/Things(1)/Datastreams
+                observationHistory:
+                  summary: Last 50 free-space readings of P3
+                  description: '`GET /Things?$filter=properties/pNumber eq ''P3''&$select=id,name&$expand=Datastreams($filter=properties/type eq ''freeSpaces'';$select=id,name;$expand=Observations($top=50;$orderby=phenomenonTime desc;$select=id,phenomenonTime,result))`'
+                  value:
+                    value:
+                    - '@iot.id': 1
+                      name: P3 Salvatorplatz
+                      properties:
+                        address: Salvatorplatz
+                        pNumber: P3
+                        operatorUrl: https://www.q-park.de/de-de/staedte/m%C3%BCnchen/salvatorplatz-altstadt/
+                      Datastreams:
+                      - '@iot.id': 1
+                        name: P3 Available parking spaces
+                        properties:
+                          type: freeSpaces
+                        phenomenonTime: 2026-11-10T20:07:07Z/2026-11-30T18:12:10Z
+                        Observations:
+                        - '@iot.id': 573359
+                          phenomenonTime: '2026-11-30T18:12:10Z'
+                          result: 80
+                        - '@iot.id': 573339
+                          phenomenonTime: '2026-11-30T18:11:10Z'
+                          result: 80
+                        - '@iot.id': 573319
+                          phenomenonTime: '2026-11-30T18:10:10Z'
+                          result: 78
+                        - '@iot.id': 573299
+                          phenomenonTime: '2026-11-30T18:09:10Z'
+                          result: 79
+                        - '@iot.id': 573279
+                          phenomenonTime: '2026-11-30T18:08:10Z'
+                          result: 78
+                        - '@iot.id': 573259
+                          phenomenonTime: '2026-11-30T18:07:10Z'
+                          result: 78
+                        - '@iot.id': 573239
+                          phenomenonTime: '2026-11-30T18:06:10Z'
+                          result: 75
+                        - '@iot.id': 573219
+                          phenomenonTime: '2026-11-30T18:05:10Z'
+                          result: 75
+                        - '@iot.id': 573199
+                          phenomenonTime: '2026-11-30T18:04:10Z'
+                          result: 75
+                        - '@iot.id': 573179
+                          phenomenonTime: '2026-11-30T18:03:10Z'
+                          result: 76
+                        - '@iot.id': 573159
+                          phenomenonTime: '2026-11-30T18:02:10Z'
+                          result: 77
+                        - '@iot.id': 573139
+                          phenomenonTime: '2026-11-30T18:01:10Z'
+                          result: 77
+                        - '@iot.id': 573119
+                          phenomenonTime: '2026-11-30T18:00:10Z'
+                          result: 78
+                        - '@iot.id': 573099
+                          phenomenonTime: '2026-11-30T17:59:10Z'
+                          result: 77
+                        - '@iot.id': 573079
+                          phenomenonTime: '2026-11-30T17:58:10Z'
+                          result: 78
+                        - '@iot.id': 573059
+                          phenomenonTime: '2026-11-30T17:57:10Z'
+                          result: 81
+                        - '@iot.id': 573039
+                          phenomenonTime: '2026-11-30T17:56:10Z'
+                          result: 80
+                        - '@iot.id': 573019
+                          phenomenonTime: '2026-11-30T17:55:10Z'
+                          result: 81
+                        - '@iot.id': 572999
+                          phenomenonTime: '2026-11-30T17:54:10Z'
+                          result: 81
+                        - '@iot.id': 572979
+                          phenomenonTime: '2026-11-30T17:53:10Z'
+                          result: 81
+                        - '@iot.id': 572959
+                          phenomenonTime: '2026-11-30T17:52:10Z'
+                          result: 81
+                        - '@iot.id': 572939
+                          phenomenonTime: '2026-11-30T17:51:10Z'
+                          result: 81
+                        - '@iot.id': 572919
+                          phenomenonTime: '2026-11-30T17:50:10Z'
+                          result: 81
+                        - '@iot.id': 572899
+                          phenomenonTime: '2026-11-30T17:49:10Z'
+                          result: 81
+                        - '@iot.id': 572879
+                          phenomenonTime: '2026-11-30T17:48:10Z'
+                          result: 82
+                        - '@iot.id': 572859
+                          phenomenonTime: '2026-11-30T17:47:10Z'
+                          result: 86
+                        - '@iot.id': 572839
+                          phenomenonTime: '2026-11-30T17:46:10Z'
+                          result: 87
+                        - '@iot.id': 572819
+                          phenomenonTime: '2026-11-30T17:45:10Z'
+                          result: 88
+                        - '@iot.id': 572799
+                          phenomenonTime: '2026-11-30T17:44:10Z'
+                          result: 91
+                        - '@iot.id': 572779
+                          phenomenonTime: '2026-11-30T17:43:10Z'
+                          result: 93
+                        - '@iot.id': 572759
+                          phenomenonTime: '2026-11-30T17:42:10Z'
+                          result: 92
+                        - '@iot.id': 572739
+                          phenomenonTime: '2026-11-30T17:41:10Z'
+                          result: 92
+                        - '@iot.id': 572719
+                          phenomenonTime: '2026-11-30T17:40:10Z'
+                          result: 93
+                        - '@iot.id': 572699
+                          phenomenonTime: '2026-11-30T17:39:10Z'
+                          result: 91
+                        - '@iot.id': 572679
+                          phenomenonTime: '2026-11-30T17:38:10Z'
+                          result: 92
+                        - '@iot.id': 572659
+                          phenomenonTime: '2026-11-30T17:37:10Z'
+                          result: 90
+                        - '@iot.id': 572639
+                          phenomenonTime: '2026-11-30T17:36:10Z'
+                          result: 91
+                        - '@iot.id': 572619
+                          phenomenonTime: '2026-11-30T17:35:10Z'
+                          result: 91
+                        - '@iot.id': 572599
+                          phenomenonTime: '2026-11-30T17:34:10Z'
+                          result: 91
+                        - '@iot.id': 572579
+                          phenomenonTime: '2026-11-30T17:33:10Z'
+                          result: 90
+                        - '@iot.id': 572559
+                          phenomenonTime: '2026-11-30T17:32:10Z'
+                          result: 90
+                        - '@iot.id': 572539
+                          phenomenonTime: '2026-11-30T17:31:10Z'
+                          result: 89
+                        - '@iot.id': 572519
+                          phenomenonTime: '2026-11-30T17:30:10Z'
+                          result: 89
+                        - '@iot.id': 572499
+                          phenomenonTime: '2026-11-30T17:29:10Z'
+                          result: 90
+                        - '@iot.id': 572479
+                          phenomenonTime: '2026-11-30T17:28:10Z'
+                          result: 92
+                        - '@iot.id': 572459
+                          phenomenonTime: '2026-11-30T17:27:10Z'
+                          result: 89
+                        - '@iot.id': 572439
+                          phenomenonTime: '2026-11-30T17:26:10Z'
+                          result: 89
+                        - '@iot.id': 572419
+                          phenomenonTime: '2026-11-30T17:25:10Z'
+                          result: 89
+                        - '@iot.id': 572399
+                          phenomenonTime: '2026-11-30T17:24:10Z'
+                          result: 87
+                        - '@iot.id': 572379
+                          phenomenonTime: '2026-11-30T17:23:10Z'
+                          result: 89
+                        Observations@iot.nextLink: https://sdi.muenchen.de/FROST-Server/v1.1/Datastreams(1)/Observations?$top=50&$skip=50&$select=%40iot.id,phenomenonTime,result&$orderby=phenomenonTime+desc,%40iot.id+asc&$skipFilter=%28phenomenonTime+lt+2026-11-30T17%3A23%3A10Z%29
+                count:
+                  summary: Number of garages
+                  description: '`GET /Things?$count=true&$top=0`'
+                  value:
+                    '@iot.count': 10
+                    value: []
+            application/geo+json:
+              schema:
+                $ref: '#/components/schemas/GeoJsonFeatureCollection'
+              example:
+                type: FeatureCollection
+                features:
+                - type: Feature
+                  properties:
+                    name: P3 Salvatorplatz
+                  geometry: null
+                '@iot.nextLink': https://sdi.muenchen.de/FROST-Server/v1.1/Projects(1)/Things?$top=1&$skip=1&$select=name&$resultFormat=GeoJSON&$orderby=%40iot.id+asc&$skipFilter=%28%40iot.id+gt+1%29
+            text/csv:
+              schema:
+                type: string
+                description: One header row with the selected fields, then one row per Thing. Nested objects are serialized as JSON strings.
+              example: |
+                name,properties
+                P3 Salvatorplatz,"{""address"":""Salvatorplatz"",""pNumber"":""P3"",""operatorUrl"":""https://www.q-park.de/de-de/staedte/m%C3%BCnchen/salvatorplatz-altstadt/""}"
+        '400':
+          description: |
+            Invalid query: a syntax error, an empty or unknown field, an unknown or repeated query parameter, a value that is
+            not a number, a negative `$skip`, `$resultFormat=dataArray`, or the partial-encoding quirk described above.
+
+            If a query parameter *name* contains bytes the gateway cannot parse (e.g. non-ASCII or control characters),
+            the 400 is returned **without a body and without a `Content-Type`**.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                parseError:
+                  summary: Query not fully percent-encoded
+                  value:
+                    code: 400
+                    type: error
+                    message: 'Query is not valid:  Encountered an error at (or somewhere around) input:1:82 Was expecting one of the following: T_RB Found string   20desc  of type INVALID'
+                illegalOperation:
+                  summary: Unsupported result format
+                  description: '`GET /Things?$resultFormat=dataArray`'
+                  value:
+                    code: 400
+                    type: error
+                    message: 'Illegal operation: ResultFormat dataArray is only valid for /Observations'
+                invalidSelect:
+                  summary: Unknown property in $select
+                  value:
+                    code: 400
+                    type: error
+                    message: Invalid property 'nonexistent' found in select, for entity type Thing
+                invalidExpandPath:
+                  summary: Unknown navigation property in $expand (different error body)
+                  value:
+                    status: 400
+                    error: Bad Request
+                parameterPollution:
+                  summary: Repeated query parameter
+                  description: '`GET /Things?$top=1&$top=2`'
+                  value:
+                    timestamp: '2026-11-30T18:28:08.514Z'
+                    path: /api/frost/v1.1/Things
+                    status: 400
+                    error: Bad Request
+                    requestId: 88884b4c-226286
+                    message: parameter pollution
+        '503':
+          description: |
+            Blocked by the F5 web-application firewall, for example because of an empty `User-Agent`, a method other than
+            GET/HEAD (`OPTIONS` and `TRACE` were observed; there is no 405), or a query with control characters (e.g. `%00`, `%1F`). The body is an HTML page with a support ID.
+          content:
+            text/html:
+              schema:
+                type: string
+                description: HTML block page of the F5 web-application firewall.
+components:
+  parameters:
+    select:
+      name: $select
+      in: query
+      description: |
+        Comma-separated list of properties to return. Without it, all properties plus `@iot.selfLink`
+        and `…@iot.navigationLink` annotations are returned. With it, those annotations are left out.
+        `id` is an alias of `@iot.id`. Sub-properties are allowed (`properties/pNumber`).
+        Nested selects go inside `$expand` (`Datastreams($select=properties)`). Unknown names cause a 400.
+      schema:
+        type: string
+        minLength: 1
+      examples:
+        frontend:
+          summary: What the web app selects
+          value: id,name,properties
+        minimal:
+          summary: Name and P-number only
+          value: name,properties/pNumber
+    expand:
+      name: $expand
+      in: query
+      description: |
+        Comma-separated navigation properties to embed. Both the slash form (`Datastreams/Observations`)
+        and the parenthesised form with nested options separated by `;` work:
+        `Datastreams($select=properties;$expand=Observations($top=1;$orderby=phenomenonTime desc))`.
+        Navigations reachable from Thing: `Locations`, `Datastreams`, `HistoricalLocations`, `MultiDatastreams` (always empty);
+        from Datastream: `Observations`, `ObservedProperty`, `Sensor`, `Thing`; from Observation: `FeatureOfInterest`
+        (the entrance point), `Datastream`. There is no depth limit. Nested collections default to `$top=100` and
+        allow at most 10000. An unknown navigation property returns 400 `{"status":400,"error":"Bad Request"}`.
+      schema:
+        type: string
+        minLength: 1
+      examples:
+        latestObservation:
+          summary: Latest reading per datastream (web app)
+          value: Locations($select=name,location,properties),Datastreams($select=properties;$expand=Observations($top=1;$orderby=phenomenonTime desc;$select=phenomenonTime,result))
+        everything:
+          summary: All related entities
+          value: Locations,Datastreams($expand=Observations($top=3;$orderby=phenomenonTime desc),ObservedProperty,Sensor)
+        freeSpacesHistory:
+          summary: Last 50 free-space readings
+          value: Datastreams($filter=properties/type eq 'freeSpaces';$select=id,name;$expand=Observations($top=50;$orderby=phenomenonTime desc;$select=id,phenomenonTime,result))
+    filter:
+      name: $filter
+      in: query
+      description: |
+        SensorThings filter expression. Supported: comparison operators (`eq`, `ne`, `gt`, `ge`, `lt`, `le`), `in`, `and`/`or`/`not`,
+        string functions (`substringof`, `startswith`, …), `any()`, paths across related entities
+        (`Datastreams/properties/type eq 'capacity'`), time arithmetic (`now() sub duration'PT5M'`) and geo functions
+        (`geo.distance`, `st_within`, `st_intersects`, all in degrees). It can also be nested inside `$expand`. Unknown fields
+        cause a 400 `Could not place '<field>' under type 'Thing' …`.
+      schema:
+        type: string
+        minLength: 1
+      examples:
+        byPNumber:
+          summary: One garage
+          value: properties/pNumber eq 'P3'
+        byPNumbers:
+          summary: Several garages
+          value: properties/pNumber in ('P3','P6','P8')
+        nearMarienplatz:
+          summary: Within ≈ 500 m of Marienplatz
+          value: geo.distance(Locations/location, geography'POINT(11.5755 48.1374)') lt 0.005
+    orderby:
+      name: $orderby
+      in: query
+      description: |
+        Sort order, e.g. `name asc` or `phenomenonTime desc` (inside an Observations expand). The default is `@iot.id asc`.
+        Strings sort lexically, so `P14` comes before `P3`.
+      schema:
+        type: string
+        minLength: 1
+      examples:
+        byName:
+          summary: Alphabetical
+          value: name asc
+    top:
+      name: $top
+      in: query
+      description: |
+        Maximum number of entities to return. Values above 10000 are clamped to 10000 silently. `0`, and also any negative value,
+        returns no entities, which is useful together with `$count=true`. Values outside the int32 range cause a 400 `For input string`.
+      schema:
+        type: integer
+        format: int32
+      examples:
+        frontend:
+          summary: All garages
+          value: 1000
+    skip:
+      name: $skip
+      in: query
+      description: Number of entities to skip (offset paging). Negative values cause a 400 (`{"status":400,"error":"Bad Request"}`).
+      schema:
+        type: integer
+        format: int32
+        minimum: 0
+    count:
+      name: $count
+      in: query
+      description: If `true`, the total number of matching entities is returned as `@iot.count` (this also works inside `$expand`).
+      schema:
+        type: boolean
+    resultFormat:
+      name: $resultFormat
+      in: query
+      description: |
+        Alternative response encoding. `GeoJSON` returns a FeatureCollection (`application/geo+json`) and `CSV` returns
+        `text/csv`. Without this parameter the response is JSON. `dataArray` is rejected with a 400 (only valid for `/Observations`).
+      schema:
+        type: string
+        enum:
+        - GeoJSON
+        - CSV
+    skipFilter:
+      name: $skipFilter
+      in: query
+      description: |
+        FROST-specific keyset-paging filter that appears in `@iot.nextLink`s, e.g. `(@iot.id gt 1)`. It is accepted when a
+        rewritten nextLink is followed. Normal clients do not set it themselves. An empty value causes a 400.
+      schema:
+        type: string
+        minLength: 1
+      examples:
+        afterId1:
+          summary: Continue after the Thing with id 1
+          value: (@iot.id gt 1)
+  schemas:
+    Error:
+      description: |
+        Error body. FROST errors use `{code, type, message}`. Unknown `$expand` navigations are rejected earlier, by
+        the framework, with `{status, error}`.
+      oneOf:
+      - $ref: '#/components/schemas/FrostError'
+      - $ref: '#/components/schemas/FrameworkError'
+    FrostError:
+      type: object
+      required:
+      - code
+      - type
+      - message
+      properties:
+        code:
+          type: integer
+          format: int32
+          description: HTTP status code.
+          examples:
+          - 400
+        type:
+          type: string
+          const: error
+          description: Always `error`.
+        message:
+          type: string
+          description: Human-readable error message from FROST.
+          examples:
+          - 'Illegal operation: ResultFormat dataArray is only valid for /Observations'
+      additionalProperties: false
+    FrameworkError:
+      type: object
+      description: |
+        Error produced in front of FROST, by the proxy or gateway.
+        * The short form `{"status":400,"error":"Bad Request"}` is returned for an unknown `$expand` navigation or a negative `$skip`.
+        * The long form, with `message: "parameter pollution"`, `timestamp`, `path` and `requestId`, is returned when a query
+          parameter is repeated (e.g. `$top=1&$top=2`).
+      required:
+      - status
+      - error
+      properties:
+        status:
+          type: integer
+          format: int32
+          description: HTTP status code.
+          examples:
+          - 400
+        error:
+          type: string
+          description: HTTP reason phrase.
+          examples:
+          - Bad Request
+        message:
+          type: string
+          description: Reason for the rejection.
+          examples:
+          - parameter pollution
+        timestamp:
+          type: string
+          format: date-time
+          description: Time of the rejection.
+        path:
+          type: string
+          description: Request path.
+          examples:
+          - /api/frost/v1.1/Things
+        requestId:
+          type: string
+          description: Gateway request id.
+          examples:
+          - 88884b4c-226286
+      additionalProperties: false
+    IotId:
+      type: integer
+      format: int64
+      description: Entity id (`@iot.id`, alias `id` in queries).
+      minimum: 1
+    IotLink:
+      type: string
+      format: uri
+      description: Absolute link to the **upstream** server (`https://sdi.muenchen.de/FROST-Server/v1.1/…`), which is not publicly reachable.
+    GeoJsonGeometry:
+      type: object
+      description: GeoJSON geometry (RFC 7946) in WGS 84 `[longitude, latitude]`. Everything in this dataset is a `Point`.
+      required:
+      - type
+      properties:
+        type:
+          type: string
+          description: GeoJSON geometry type.
+          enum:
+          - Point
+          - MultiPoint
+          - LineString
+          - MultiLineString
+          - Polygon
+          - MultiPolygon
+          - GeometryCollection
+        coordinates:
+          type: array
+          description: Positions; for a `Point`, `[longitude, latitude]`.
+          items: {}
+        geometries:
+          type: array
+          description: Member geometries of a `GeometryCollection`.
+          items: {}
+      examples:
+      - type: Point
+        coordinates:
+        - 11.574566804242702
+        - 48.14226715163222
+    TimeInterval:
+      type: string
+      description: ISO 8601 interval `start/end`.
+      pattern: ^\S+/\S+$
+      examples:
+      - 2026-11-10T20:07:07Z/2026-11-30T18:07:10Z
+    ThingCollection:
+      type: object
+      description: A page of Things.
+      properties:
+        value:
+          type: array
+          description: The garages on this page.
+          items:
+            $ref: '#/components/schemas/Thing'
+        '@iot.count':
+          type: integer
+          format: int64
+          description: Total number of matches. Only present with `$count=true`.
+        '@iot.nextLink':
+          allOf:
+          - $ref: '#/components/schemas/IotLink'
+          description: |
+            Next page, present when more results exist. It points at `…/Projects(1)/Things` upstream. Replace that prefix with
+            `https://parkhausradar.muenchen.de/api/frost/v1.1/Things` to follow it.
+      required:
+      - value
+      additionalProperties: false
+    Thing:
+      type: object
+      description: One parking garage. Every property is optional because of `$select`.
+      properties:
+        '@iot.id':
+          $ref: '#/components/schemas/IotId'
+        '@iot.selfLink':
+          $ref: '#/components/schemas/IotLink'
+        name:
+          type: string
+          description: '`"<pNumber> <display name>"`'
+          examples:
+          - P3 Salvatorplatz
+        description:
+          type: string
+          description: Short description.
+          examples:
+          - Parking garage P3
+        properties:
+          $ref: '#/components/schemas/ThingProperties'
+        restricted:
+          type: boolean
+          description: FROST extension (not part of SensorThings). Always `false` here.
+        Locations:
+          type: array
+          description: Garage and entrance points. Only present when expanded.
+          items:
+            $ref: '#/components/schemas/Location'
+        Datastreams:
+          type: array
+          description: The `freeSpaces` and `capacity` time series. Only present when expanded.
+          items:
+            $ref: '#/components/schemas/Datastream'
+        HistoricalLocations:
+          type: array
+          description: Location history. Only present when expanded.
+          items:
+            $ref: '#/components/schemas/HistoricalLocation'
+        MultiDatastreams:
+          type: array
+          description: Always empty in this dataset.
+          items:
+            type: object
+        Projects:
+          type: array
+          description: FROST extension used for access control. Not documented here.
+          items:
+            type: object
+      patternProperties:
+        ^[A-Za-z]+@iot\.(navigationLink|nextLink)$:
+          $ref: '#/components/schemas/IotLink'
+        ^[A-Za-z]+@iot\.count$:
+          type: integer
+          format: int64
+      additionalProperties: false
+    ThingProperties:
+      type: object
+      description: Garage metadata.
+      properties:
+        pNumber:
+          type: string
+          description: Number of the garage in the Munich parking guidance system.
+          pattern: ^P\d+$
+          examples:
+          - P3
+        address:
+          type: string
+          description: Street address.
+          examples:
+          - Salvatorplatz
+        operatorUrl:
+          type:
+          - string
+          - 'null'
+          format: uri
+          description: Operator website. `null` if unknown (currently P22).
+      additionalProperties: false
+    Location:
+      type: object
+      properties:
+        '@iot.id':
+          $ref: '#/components/schemas/IotId'
+        '@iot.selfLink':
+          $ref: '#/components/schemas/IotLink'
+        name:
+          type: string
+          examples:
+          - P3 Garage
+          - P3 Entrance 1
+        description:
+          type: string
+        encodingType:
+          type: string
+          const: application/geo+json
+        location:
+          $ref: '#/components/schemas/GeoJsonGeometry'
+        properties:
+          type: object
+          properties:
+            type:
+              type: string
+              enum:
+              - garage
+              - entrance
+              description: Each Thing has exactly one `garage` location and zero or more `entrance` locations.
+          additionalProperties: false
+        restricted:
+          type: boolean
+        Things:
+          type: array
+          items:
+            $ref: '#/components/schemas/Thing'
+        HistoricalLocations:
+          type: array
+          items:
+            $ref: '#/components/schemas/HistoricalLocation'
+      patternProperties:
+        ^[A-Za-z]+@iot\.(navigationLink|nextLink)$:
+          $ref: '#/components/schemas/IotLink'
+        ^[A-Za-z]+@iot\.count$:
+          type: integer
+          format: int64
+      additionalProperties: false
+    HistoricalLocation:
+      type: object
+      properties:
+        '@iot.id':
+          $ref: '#/components/schemas/IotId'
+        '@iot.selfLink':
+          $ref: '#/components/schemas/IotLink'
+        time:
+          type: string
+          format: date-time
+        Thing:
+          $ref: '#/components/schemas/Thing'
+        Locations:
+          type: array
+          items:
+            $ref: '#/components/schemas/Location'
+      patternProperties:
+        ^[A-Za-z]+@iot\.(navigationLink|nextLink)$:
+          $ref: '#/components/schemas/IotLink'
+        ^[A-Za-z]+@iot\.count$:
+          type: integer
+          format: int64
+      additionalProperties: false
+    Datastream:
+      type: object
+      description: A time series of one garage. `properties.type` tells free spaces and capacity apart.
+      properties:
+        '@iot.id':
+          $ref: '#/components/schemas/IotId'
+        '@iot.selfLink':
+          $ref: '#/components/schemas/IotLink'
+        name:
+          type: string
+          examples:
+          - P3 Available parking spaces
+          - P3 Capacity
+        description:
+          type: string
+        observationType:
+          type: string
+          format: uri
+          examples:
+          - http://www.opengis.net/def/observationType/OGC-OM/2.0/OM_CountObservation
+        unitOfMeasurement:
+          $ref: '#/components/schemas/UnitOfMeasurement'
+        observedArea:
+          $ref: '#/components/schemas/GeoJsonGeometry'
+        phenomenonTime:
+          $ref: '#/components/schemas/TimeInterval'
+        resultTime:
+          oneOf:
+          - $ref: '#/components/schemas/TimeInterval'
+          - type: 'null'
+        properties:
+          type: object
+          properties:
+            type:
+              type: string
+              enum:
+              - freeSpaces
+              - capacity
+          additionalProperties: false
+        restricted:
+          type: boolean
+        Thing:
+          $ref: '#/components/schemas/Thing'
+        Sensor:
+          $ref: '#/components/schemas/Sensor'
+        ObservedProperty:
+          $ref: '#/components/schemas/ObservedProperty'
+        Observations:
+          type: array
+          items:
+            $ref: '#/components/schemas/Observation'
+      patternProperties:
+        ^[A-Za-z]+@iot\.(navigationLink|nextLink)$:
+          $ref: '#/components/schemas/IotLink'
+        ^[A-Za-z]+@iot\.count$:
+          type: integer
+          format: int64
+      additionalProperties: false
+    UnitOfMeasurement:
+      type: object
+      properties:
+        name:
+          type: string
+          examples:
+          - Parking spaces
+        definition:
+          type: string
+          examples:
+          - urn:parkhausradar:unit:parkingSpaces
+        symbol:
+          type: string
+          description: Empty string.
+      additionalProperties: false
+    Observation:
+      type: object
+      description: One reading. Readings are written every 60 s.
+      properties:
+        '@iot.id':
+          $ref: '#/components/schemas/IotId'
+        '@iot.selfLink':
+          $ref: '#/components/schemas/IotLink'
+        phenomenonTime:
+          type: string
+          format: date-time
+          description: Measurement time (UTC, whole seconds).
+          examples:
+          - '2026-11-30T18:07:10Z'
+        resultTime:
+          type:
+          - string
+          - 'null'
+          format: date-time
+          description: Always `null` in this dataset.
+        result:
+          type: integer
+          format: int32
+          description: Number of free spaces or the capacity, depending on the Datastream's `properties.type`.
+          examples:
+          - 78
+        resultQuality: {}
+        validTime:
+          type:
+          - string
+          - 'null'
+        parameters:
+          type:
+          - object
+          - 'null'
+        Datastream:
+          $ref: '#/components/schemas/Datastream'
+        FeatureOfInterest:
+          $ref: '#/components/schemas/FeatureOfInterest'
+      patternProperties:
+        ^[A-Za-z]+@iot\.(navigationLink|nextLink)$:
+          $ref: '#/components/schemas/IotLink'
+        ^[A-Za-z]+@iot\.count$:
+          type: integer
+          format: int64
+      additionalProperties: false
+    ObservedProperty:
+      type: object
+      properties:
+        '@iot.id':
+          $ref: '#/components/schemas/IotId'
+        '@iot.selfLink':
+          $ref: '#/components/schemas/IotLink'
+        name:
+          type: string
+          examples:
+          - Available parking spaces
+          - Capacity
+        definition:
+          type: string
+          enum:
+          - urn:parkhausradar:observedProperty:freeSpaces
+          - urn:parkhausradar:observedProperty:capacity
+        description:
+          type: string
+        properties:
+          type:
+          - object
+          - 'null'
+        Datastreams:
+          type: array
+          items:
+            $ref: '#/components/schemas/Datastream'
+      patternProperties:
+        ^[A-Za-z]+@iot\.(navigationLink|nextLink)$:
+          $ref: '#/components/schemas/IotLink'
+        ^[A-Za-z]+@iot\.count$:
+          type: integer
+          format: int64
+      additionalProperties: false
+    Sensor:
+      type: object
+      properties:
+        '@iot.id':
+          $ref: '#/components/schemas/IotId'
+        '@iot.selfLink':
+          $ref: '#/components/schemas/IotLink'
+        name:
+          type: string
+          examples:
+          - Munich Parking Guidance System
+        description:
+          type: string
+        encodingType:
+          type: string
+          examples:
+          - text/html
+        metadata:
+          type: string
+          examples:
+          - https://pls-muc-z.com/pls/info/parkhaus.html
+        properties:
+          type:
+          - object
+          - 'null'
+        Datastreams:
+          type: array
+          items:
+            $ref: '#/components/schemas/Datastream'
+      patternProperties:
+        ^[A-Za-z]+@iot\.(navigationLink|nextLink)$:
+          $ref: '#/components/schemas/IotLink'
+        ^[A-Za-z]+@iot\.count$:
+          type: integer
+          format: int64
+      additionalProperties: false
+    FeatureOfInterest:
+      type: object
+      description: Where an observation was taken (the garage entrance point).
+      properties:
+        '@iot.id':
+          $ref: '#/components/schemas/IotId'
+        '@iot.selfLink':
+          $ref: '#/components/schemas/IotLink'
+        name:
+          type: string
+        description:
+          type: string
+        encodingType:
+          type: string
+        feature:
+          $ref: '#/components/schemas/GeoJsonGeometry'
+        properties:
+          type:
+          - object
+          - 'null'
+        Observations:
+          type: array
+          items:
+            $ref: '#/components/schemas/Observation'
+      patternProperties:
+        ^[A-Za-z]+@iot\.(navigationLink|nextLink)$:
+          $ref: '#/components/schemas/IotLink'
+        ^[A-Za-z]+@iot\.count$:
+          type: integer
+          format: int64
+      additionalProperties: false
+    GeoJsonFeatureCollection:
+      type: object
+      description: |
+        Response for `$resultFormat=GeoJSON`. Each Thing becomes one Feature, and the selected fields become its `properties`.
+        If the page is empty, the server leaves out `features` entirely and returns just `{"type":"FeatureCollection"}`.
+      required:
+      - type
+      properties:
+        type:
+          type: string
+          const: FeatureCollection
+          description: Always `FeatureCollection`.
+        features:
+          type: array
+          description: One Feature per Thing.
+          items:
+            type: object
+            required:
+            - type
+            properties:
+              type:
+                type: string
+                const: Feature
+                description: Always `Feature`.
+              properties:
+                type:
+                - object
+                - 'null'
+                description: The selected Thing fields.
+              geometry:
+                description: Location geometry, or `null` when no location was selected or expanded.
+                oneOf:
+                - $ref: '#/components/schemas/GeoJsonGeometry'
+                - type: 'null'
+        '@iot.nextLink':
+          allOf:
+          - $ref: '#/components/schemas/IotLink'
+          description: Next page (upstream URL, see ThingCollection).
+        '@iot.count':
+          type: integer
+          format: int64
+          description: Total number of matches (with `$count=true`).

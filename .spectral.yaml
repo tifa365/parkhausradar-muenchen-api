@@ -1,0 +1,32 @@
+# Lint ruleset for `lint-openapi` (IBM openapi-validator).
+# It extends the IBM ruleset and switches off only the house-style rules that conflict with this API.
+# The API implements an external standard (OGC SensorThings v1.1 / OData-style query options) that we
+# document as-is, so its names, casing and shapes are not ours to change.
+extends: '@ibm-cloud/openapi-ruleset'
+rules:
+  # Names are fixed by the SensorThings standard: /Things, $select, @iot.id, Datastreams, freeSpaces, …
+  ibm-path-segment-casing-convention: off
+  ibm-parameter-casing-convention: off
+  ibm-property-casing-convention: off
+  ibm-enum-casing-convention: off
+  ibm-operationid-casing-convention: off
+  # OpenAPI 3.1 / JSON Schema 2020-12 features that these rules (written for 3.0) reject:
+  # const, type: 'null', format: uri, patternProperties next to additionalProperties: false.
+  ibm-schema-keywords: off
+  ibm-schema-type-format: off
+  ibm-pattern-properties: off
+  ibm-no-nullable-properties: off
+  ibm-well-defined-dictionaries: off
+  # $select can drop any field, so no response field can be required and none has fixed bounds.
+  ibm-required-array-properties-in-response: off
+  ibm-integer-attributes: off
+  ibm-string-attributes: off
+  ibm-array-attributes: off
+  # SensorThings uses `value` as its collection property and its own error bodies; the entity graph is
+  # inherently circular (Thing → Datastream → Thing); inline enums of sub-objects mirror the standard.
+  ibm-collection-array-property: off
+  ibm-error-response-schemas: off
+  ibm-no-circular-refs: off
+  ibm-avoid-inline-schemas: off
+  # The 503 comes from the F5 firewall and really is HTML.
+  ibm-error-content-type-is-json: off
